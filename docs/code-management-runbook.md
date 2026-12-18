@@ -266,6 +266,8 @@ Every `/status` and `/activate` outcome writes one structured entry (`route`, `o
 
 The activation code, the ID token, the request body, the `note` field and error messages are never logged. A `fault` carries only the error's class name.
 
+Each `fault`, and each throw from the `codeControl`, `bannerControl` and `configStale` triggers, also goes to Sentry (`functions/src/sentry.ts`) under the same rule: the error's class, its stack, the route or trigger, the event id, and an error code such as `database/permission-denied` when there is one. No message, request, headers or body are sent; `test/sentry.test.ts` pins this. Sentry is for reading the stack after the fact. The alert below is still what pages.
+
 ### Alert: `code_management server errors`
 
 Fires when more than 3 ERROR-severity entries land in a 15 minute window, then closes itself after an hour of quiet. Cloud Run also writes its own ERROR request log for every 5xx, so one failed request is normally two entries; more than 3 therefore means at least two failed requests in 15 minutes, for a fault the app logs itself. Faults the app cannot log (crash on start, out of memory) leave only the Cloud Run request entry, one per request, so those need 4 failed requests in 15 minutes to page. With about 400 users opening the app a few times a day, a single isolated blip does not page, and a real outage shows up within minutes of the first couple of users.

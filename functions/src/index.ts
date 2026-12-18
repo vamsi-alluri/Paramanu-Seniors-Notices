@@ -8,6 +8,7 @@ import { AuthError, verifyBearer } from "./auth";
 import { claim, statusFor } from "./codes";
 import { handleConfigUpdate } from "./config";
 import { handleBannerWrite, handleCodeWrite } from "./control";
+import { reportFault } from "./sentry";
 
 // Must match the Realtime Database region (paramanu-seniors-default-rtdb is in
 // asia-southeast1) so the function sits next to the data it reads. Database
@@ -130,12 +131,14 @@ export function handle(req: IncomingMessage, res: ServerResponse): void {
     // A fault is a 500 (the client reads it as inconclusive), never a "revoked" or
     // "refused" body.
     const route: Route = path === "/status" ? "status" : "activate";
-    (route === "status" ? status : activate)(req, res).catch((e: unknown) => {
+    (route === "status" ? status : activate)(req, res).catch(async (e: unknown) => {
       // The error's name only: its message may carry the database path, i.e. the code.
       logOutcome("error", route, "fault", {
         httpStatus: 500,
         errorName: e instanceof Error ? e.name : typeof e,
       });
+      // Before the 500 goes out: the instance loses its CPU once the response is sent.
+      await reportFault(e, { route });
       if (!res.headersSent) sendJson(res, 500, { error: "internal" });
     });
     return;
@@ -169,6 +172,17 @@ export const codeManagement = onRequest({ region: REGION, maxInstances: MAX_INST
 // message sent twice is harmless because the phone ignores a stamp it has applied.
 const CONTROL_OPTIONS = { region: REGION, instance: DATABASE_INSTANCE, maxInstances: 2, retry: true };
 
+// A throw from a trigger is a fault worth retrying (see control.ts), so it goes to Sentry and is
+// then rethrown for the retry. Each retry that fails again reports again.
+async function reported(trigger: string, eventId: string, run: () => Promise<void>): Promise<void> {
+  try {
+    await run();
+  } catch (e) {
+    await reportFault(e, { trigger, eventId });
+    throw e;
+  }
+}
+
 // The event's own time is the stamp the phone orders messages by. Every CloudEvent
 // carries one; Date.now() is only a guard against a malformed one.
 function eventMillis(time: string): number {
@@ -177,29 +191,33 @@ function eventMillis(time: string): number {
 }
 
 export const codeControl = onValueWritten({ ...CONTROL_OPTIONS, ref: "/codes/{code}" }, (event) =>
-  handleCodeWrite({
-    code: event.params.code,
-    before: event.data.before.val(),
-    after: event.data.after.val(),
-    at: eventMillis(event.time),
-    eventId: event.id,
-  }),
+  reported("codeControl", event.id, () =>
+    handleCodeWrite({
+      code: event.params.code,
+      before: event.data.before.val(),
+      after: event.data.after.val(),
+      at: eventMillis(event.time),
+      eventId: event.id,
+    }),
+  ),
 );
 
 export const bannerControl = onValueWritten(
   { ...CONTROL_OPTIONS, ref: "/dispensaries/{dispensary}/info" },
   (event) =>
-    handleBannerWrite({
-      dispensary: event.params.dispensary,
-      before: event.data.before.val(),
-      after: event.data.after.val(),
-      eventId: event.id,
-    }),
+    reported("bannerControl", event.id, () =>
+      handleBannerWrite({
+        dispensary: event.params.dispensary,
+        before: event.data.before.val(),
+        after: event.data.after.val(),
+        eventId: event.id,
+      }),
+    ),
 );
 
 // configStale to every install on each Remote Config publish (src/config.ts). Publishes are rare
 // and hand-made, so one instance; retry for the same reason as the triggers above, and a repeat
 // costs each phone one extra fetch.
 export const configStale = onConfigUpdated({ region: REGION, maxInstances: 1, retry: true }, (event) =>
-  handleConfigUpdate({ at: eventMillis(event.time), eventId: event.id }),
+  reported("configStale", event.id, () => handleConfigUpdate({ at: eventMillis(event.time), eventId: event.id })),
 );
